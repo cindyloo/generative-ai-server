@@ -1659,6 +1659,15 @@ def run_rig_pipeline(task_id: str, classify_id: str, user_id: str, host: str):
         rigged_usdz_path, rigged_usdz_clips = export_rigged_usdz(
             rigged_path, 0.1 if (is_vehicle or is_mechanical) else None)
 
+        # The vehicle scripts' intermediate GLBs, each about the size of the
+        # full mesh: rigged.glb is built from them, and a re-rig writes them
+        # again. Kept when the rig fails, for debugging.
+        if is_vehicle or is_mechanical:
+            for name in ('separated.glb', 'animated.glb'):
+                path = os.path.join(_rd, f"{classify_id}_{name}")
+                if os.path.exists(path):
+                    os.unlink(path)
+
         # ── Update mesh record (paths are not stored — reconstructed at read time)
         if decimated_path:
             _store.upsert_mesh(classify_id, {**mesh_data})
@@ -1729,11 +1738,10 @@ def _run_mesh_task(task_id: str, classify_id: str, img: Image.Image,
         _mesh_tasks[task_id] = {'status': 'downloading', 'progress': 70}
         _rd       = _rdir(classify_id)
         glb_path  = os.path.join(_rd, f"{classify_id}_mesh.glb")
-        usdz_path = None
         download_file(glb_url, glb_path)
-        if usdz_url:
-            usdz_path = os.path.join(_rd, f"{classify_id}_mesh.usdz")
-            download_file(usdz_url, usdz_path)
+        # Meshy's own USDZ (20-30 MB) isn't downloaded: nothing reads it, and
+        # /rig writes the rigged USDZ. usdz_url keeps Meshy's link to it.
+        usdz_path = None
 
         _mesh_tasks[task_id] = {'status': 'decimating', 'progress': 85}
         decimated_path = os.path.join(_rd, f"{classify_id}_decimated.glb")

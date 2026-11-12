@@ -311,7 +311,10 @@ def _inject_urls(record: dict, host: str) -> dict:
         msh['usdz_path']          = _resolve_path(cid, 'mesh.usdz')
         msh['decimated_glb_path'] = _resolve_path(cid, 'decimated.glb')
     msh['glb_local_url']       = _local_url(msh.get('glb_path'),           host)
-    msh['usdz_local_url']      = _local_url(msh.get('usdz_path'),          host)
+    # Meshy's USDZ is no longer downloaded: only link one that's on disk
+    msh['usdz_local_url']      = (_local_url(msh['usdz_path'], host)
+                                  if msh.get('usdz_path') and os.path.exists(msh['usdz_path'])
+                                  else None)
     msh['decimated_local_url'] = _local_url(msh.get('decimated_glb_path'), host)
 
     # rig — resolve local paths across all layouts
