@@ -3,8 +3,15 @@
 ## Why
 The paper needs one figure that shows what the pipeline can and cannot do: a grid of characters across body types and drawing styles, each marked as works, partly works or fails. We also want learning curves for the training figure. Running the wooden robot by hand took about an hour, so we'd like to run the grid as a batch on your side.
 
-## Inputs (from us)
-16 images in one folder, with a `grid.csv` listing each image's id, file name and rendering prompt. File names: `<id>_<body>_<style>_<object>.png`, e.g. `07_animal_kid-natural_tapir.png`.
+## Inputs
+Could you generate the 16 input images too? Any image generator is fine. For the wooden robot I used Gemini in three styles:
+- **ink:** a clean ink drawing of the character in a T-pose
+- **kid T-pose:** the same character as a 7-year-old's drawing, in a T-pose
+- **kid natural pose:** the same character as a 7-year-old's drawing, standing naturally
+
+I can send the three robot images as examples. Please keep each character the same across its three styles, with one character per image on a plain background.
+
+Put the images in one folder, with a `grid.csv` listing each image's id, file name, the prompt used to generate it and the rendering prompt. File names: `<id>_<body>_<style>_<object>.png`, e.g. `07_animal_kid-natural_tapir.png`.
 
 | Body type | Object | Styles |
 |---|---|---|
@@ -15,7 +22,7 @@ The paper needs one figure that shows what the pipeline can and cannot do: a gri
 | Other | Teapot | ink, kid T-pose, kid natural pose |
 | Humanoid | Stick figure | kid natural pose |
 
-The images are Gemini-generated for now. We may swap in real drawings for the final figure.
+Generated images are fine for now. We may swap in real drawings for the final figure.
 
 ## Steps for each image
 Run the same steps as the web app, with the same settings for every image:
@@ -51,7 +58,7 @@ One folder per image, named by its id:
 Plus one `results.csv` for the whole grid, with one row per image: id, body type, style, classify category and rig type, the last step completed, the time per step, the match after each round, errors, and the commit hashes of `codeai-hackathon` and `generative-ai-server`. Leave two empty columns, `label` (works / partly / fails) and `note`; we'll fill them in together.
 
 ## Cost
-About 16 Meshy meshes, 16 or more fal.ai renders and up to 16 T-pose images. Training runs on the server and costs nothing extra. The web app limits renders and T-poses per minute and per day, so the batch should wait between calls.
+16 generated input images, about 16 Meshy meshes, 16 or more fal.ai renders and up to 16 T-pose images. Training runs on the server and costs nothing extra. The web app limits renders and T-poses per minute and per day, so the batch should wait between calls.
 
 ## Questions for you
 - Can the render and the trainer take a fixed seed?
