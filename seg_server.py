@@ -1118,6 +1118,88 @@ def _upgrade_cached_tail(classify_id: str, record: dict) -> dict:
     return upgraded
 
 
+#: asset.extras key naming the record a rigged GLB was built from, so a
+#: client holding only the file (downloaded, then loaded back later) can still
+#: ask for it to be re-rigged, e.g. with joints moved (/joints/move).
+GLB_ID_KEY = 'seg_server_id'
+
+
+def stamp_glb_id(glb: bytes, classify_id: str) -> bytes:
+    """
+    The GLB with asset.extras.seg_server_id = classify_id. Only the JSON chunk
+    is rebuilt; the BIN chunk is copied as it is. Anything that isn't a GLB
+    comes back unchanged.
+    """
+    try:
+        magic, version, _length = struct.unpack_from('<4sII', glb)
+        json_len, json_type = struct.unpack_from('<I4s', glb, 12)
+        if magic != b'glTF' or version != 2 or json_type != b'JSON':
+            return glb
+        doc = json.loads(glb[20:20 + json_len].rstrip(b' \x00').decode('utf-8'))
+    except (struct.error, ValueError, UnicodeDecodeError):
+        return glb
+    extras = doc.setdefault('asset', {}).setdefault('extras', {})
+    if not isinstance(extras, dict) or extras.get(GLB_ID_KEY) == classify_id:
+        return glb
+    extras[GLB_ID_KEY] = classify_id
+    payload = json.dumps(doc, separators=(',', ':')).encode('utf-8')
+    payload += b' ' * (-len(payload) % 4)
+    rest = glb[20 + json_len:]
+    body = struct.pack('<I4s', len(payload), b'JSON') + payload + rest
+    return struct.pack('<4sII', b'glTF', 2, 12 + len(body)) + body
+
+
+def _stamp_glb_file(path: str, classify_id: str) -> None:
+    """Stamp a rigged GLB on disk with its record id (non-fatal)."""
+    try:
+        with open(path, 'rb') as f:
+            glb = f.read()
+        stamped = stamp_glb_id(glb, classify_id)
+        if stamped is not glb:
+            with open(path, 'wb') as f:
+                f.write(stamped)
+    except OSError as e:
+        log.warning(f"Couldn't stamp {path} with its id (non-fatal): {e}")
+
+
+def _joint_space_glb(classify_id: str) -> str:
+    """The mesh /rig places joints on (decimated if made), so positions map
+    the same way both ways."""
+    _dec = ps._resolve_path(classify_id, 'decimated.glb')
+    return _dec if os.path.exists(_dec) else ps._resolve_path(classify_id, 'mesh.glb')
+
+
+def move_joints(joints_data: dict, positions: dict, verts) -> tuple[dict, list]:
+    """
+    Joints with some moved: `positions` maps joint names to [x, y, z] in the
+    rigged model's space (the mesh's, Y up), as a joint editor reads them off
+    the rig. Each becomes position_normalized over the mesh bounds, exactly
+    the inverse of joints_from_model, so the next /rig puts the joint where
+    it was dropped. The joints as they were are kept as previous_joint_hints,
+    one step of undo. Returns (new joints, names it didn't know).
+    """
+    verts = np.asarray(verts)
+    bmin, bmax = verts.min(axis=0), verts.max(axis=0)
+    brange = bmax - bmin
+    brange[brange == 0] = 1.0
+    moved = copy.deepcopy(joints_data)
+    hints = {h.get('name'): h for h in moved.get('joint_hints', [])
+             if isinstance(h, dict)}
+    unknown = []
+    for name, position in positions.items():
+        hint = hints.get(name)
+        if hint is None:
+            unknown.append(name)
+            continue
+        norm = np.clip((np.asarray(position, dtype=float) - bmin) / brange, 0.0, 1.0)
+        hint['position_normalized'] = {
+            'x': round(float(norm[0]), 4), 'y': round(float(norm[1]), 4),
+            'z': round(float(norm[2]), 4)}
+    moved['previous_joint_hints'] = copy.deepcopy(joints_data.get('joint_hints', []))
+    moved['moved_by_hand'] = True
+    return moved, unknown
+
+
 #: object_type words for creatures with a tail behind the body: fish and
 #: birds. (Not every flyer: a bee has no tail.)
 TAILED_KEYWORDS = frozenset({
@@ -1140,18 +1222,127 @@ def has_tail(object_type: str) -> bool:
     return False
 
 
+def _depth_hits(mesh, x: float, y: float) -> list:
+    """
+    Where the line through (x, y), along the depth axis, crosses the mesh:
+    the z of every crossing, front (+Z) first. A plain numpy test against the
+    triangles under the point, so it needs no ray-casting library.
+    """
+    tri = np.asarray(mesh.triangles)
+    lo, hi = tri.min(axis=1), tri.max(axis=1)
+    under = (lo[:, 0] <= x) & (hi[:, 0] >= x) & (lo[:, 1] <= y) & (hi[:, 1] >= y)
+    t = tri[under]
+    if not len(t):
+        return []
+    a, b, c = t[:, 0], t[:, 1], t[:, 2]
+    # Barycentric weights of (x, y) in each triangle's XY shadow.
+    det = (b[:, 1] - c[:, 1]) * (a[:, 0] - c[:, 0]) + (c[:, 0] - b[:, 0]) * (a[:, 1] - c[:, 1])
+    ok = np.abs(det) > 1e-12
+    det = np.where(ok, det, 1.0)
+    w1 = ((b[:, 1] - c[:, 1]) * (x - c[:, 0]) + (c[:, 0] - b[:, 0]) * (y - c[:, 1])) / det
+    w2 = ((c[:, 1] - a[:, 1]) * (x - c[:, 0]) + (a[:, 0] - c[:, 0]) * (y - c[:, 1])) / det
+    w3 = 1.0 - w1 - w2
+    inside = ok & (w1 >= 0) & (w2 >= 0) & (w3 >= 0)
+    z = w1 * a[:, 2] + w2 * b[:, 2] + w3 * c[:, 2]
+    return sorted(set(np.round(z[inside], 6).tolist()), reverse=True)
+
+
+def _solid_spans(hits: list) -> list:
+    """Crossings, front first, paired into the solid stretches between them:
+    [(front z, back z), ...]. A lone crossing (an open mesh) is a thin one."""
+    spans = [(hits[i], hits[i + 1]) for i in range(0, len(hits) - 1, 2)]
+    if len(hits) % 2:
+        spans.append((hits[-1], hits[-1]))
+    return spans
+
+
+def place_joint_depth(joints_data: dict, mesh, depth_hints: dict | None = None) -> dict:
+    """
+    Put each joint at the right depth, from the mesh itself.
+
+    The joints model sees the model from the front: it can say where a joint
+    is left/right and up/down, but depth is a guess. So look along the depth
+    axis through the mesh at each joint's spot and put the joint in the
+    middle of the solid part there: an arm's middle, the torso's middle. Where
+    there's more than one part along the line — a turtle facing the camera
+    has a front leg in front of a back leg — the model's guess picks which:
+    `depth_hints` maps joint names to its z, where 0 is the FRONT (+Z, the
+    side the camera sees) and 1 the back. With no guess, or 0.5, the part
+    nearest the middle of the model wins. A spot just off the mesh (between
+    the legs, say) looks a little to each side first. Stored z is then the
+    rig's own: (world z - min z) / depth, so 0 is the back.
+    """
+    verts  = np.asarray(mesh.vertices)
+    bmin, bmax = verts.min(axis=0), verts.max(axis=0)
+    brange = bmax - bmin
+    brange[brange == 0] = 1.0
+    depth_hints = depth_hints or {}
+    middle = (bmin[2] + bmax[2]) / 2
+    reach = 0.03 * max(brange[0], brange[1])
+
+    for hint in joints_data.get('joint_hints', []):
+        if not isinstance(hint, dict):
+            continue
+        p = hint.get('position_normalized') or {}
+        x = bmin[0] + float(np.clip(p.get('x', 0.5), 0, 1)) * brange[0]
+        y = bmin[1] + float(np.clip(p.get('y', 0.5), 0, 1)) * brange[1]
+        spans = []
+        for dx, dy in ((0, 0), (reach, 0), (-reach, 0), (0, reach), (0, -reach),
+                       (2 * reach, 0), (-2 * reach, 0), (0, 2 * reach), (0, -2 * reach)):
+            spans = _solid_spans(_depth_hits(mesh, x + dx, y + dy))
+            if spans:
+                break
+        if not spans:
+            continue
+        guess = depth_hints.get(hint.get('name'))
+        if isinstance(guess, (int, float)) and abs(guess - 0.5) > 0.05:
+            want = bmax[2] - float(np.clip(guess, 0, 1)) * brange[2]
+        else:
+            want = middle
+        front, back = min(spans, key=lambda s: 0.0 if s[1] <= want <= s[0]
+                          else min(abs(want - s[0]), abs(want - s[1])))
+        z = (front + back) / 2
+        p['z'] = round(float(np.clip((z - bmin[2]) / brange[2], 0, 1)), 4)
+        hint['position_normalized'] = p
+    return joints_data
+
+
+def _back_direction(hint_map: dict, bmin, brange) -> tuple:
+    """
+    Which way is the back of the body: (axis, sign), the back being the far
+    end of mesh axis `axis` in direction `sign`. From the head's place
+    relative to the pelvis (or root): a creature facing the camera has its
+    head above it, and its back is -Z; one drawn side-on has its head off to
+    one side along X, and its back is the other side.
+    """
+    def world(name):
+        p = (hint_map.get(name) or {}).get('position_normalized') or {}
+        return bmin + np.array([p.get('x', 0.5), p.get('y', 0.5), p.get('z', 0.5)]) * brange
+    head = next((n for n in ('joint_head', 'joint_neck') if n in hint_map), None)
+    body = next((n for n in ('joint_pelvis', 'joint_hips', 'joint_root') if n in hint_map), None)
+    if head and body:
+        forward = world(head) - world(body)
+        flat = np.array([forward[0], forward[2]])
+        if np.linalg.norm(flat) > 0.15 * float(brange.max()):
+            if abs(flat[0]) >= abs(flat[1]):
+                return 0, -float(np.sign(flat[0]))
+            return 2, -float(np.sign(flat[1]))
+    return 2, -1.0
+
+
 def add_tail(joints_data: dict, mesh, object_type: str) -> dict:
     """
     Give a fish or a bird a two-joint tail: joint_tail_base -> joint_tail_tip,
     parented to the pelvis (or, for the pelvis-less flying skeleton, root).
 
     The joints model sees the creature from the front, where its tail is
-    hidden behind the body, and depth is pinned to 0.5 — so it never places
-    one.
-    The mesh knows. Behind the body (mesh -Z; the face is +Z) the tip goes
-    in the middle of the back end, and the base where the body narrows most
-    on the way there — the join between body and tail fin. (The single
-    furthest vertex is no good for the tip: it is the corner of a fin lobe.)
+    often hidden behind the body — so it rarely places one.
+    The mesh knows. Behind the body (see _back_direction: mesh -Z for one
+    facing the camera, the side away from the head for one drawn side-on)
+    the tip goes in the middle of the back end, and the base where the body
+    narrows most on the way there — the join between body and tail fin. (The
+    single furthest vertex is no good for the tip: it is the corner of a fin
+    lobe.)
     Skinning goes by distance to bone segments, so the tail's vertices then
     follow these joints.
 
@@ -1187,25 +1378,31 @@ def add_tail(joints_data: dict, mesh, object_type: str) -> dict:
     hint_map = {h['name']: h for h in hints if isinstance(h, dict)}
     centre = to_world(hint_map[parent].get('position_normalized', {}))
 
-    depth = brange[2]
-    back = bmin[2]
+    # Distances measured backwards along the body: `along` grows toward the
+    # back, whichever axis and way that is.
+    axis, sign = _back_direction(hint_map, bmin, brange)
+    across = [i for i in range(3) if i != axis]
+    along = verts[:, axis] * sign
+    depth = brange[axis]
+    back = along.max()
+    centre_along = centre[axis] * sign
     # A tail sticks out a good way: compared with the model's biggest
     # dimension, not its depth, so a flat drawing isn't mistaken for a fish
     # that's all tail.
-    if centre[2] - back < 0.25 * brange.max():
+    if back - centre_along < 0.25 * brange.max():
         log.info("  Tail: back of the mesh too short for a tail, skipping")
         return joints_data
-    tip = verts[verts[:, 2] < back + 0.08 * depth].mean(axis=0)
+    tip = verts[along > back - 0.08 * depth].mean(axis=0)
 
     # Slice from just behind the centre to near the back; the slice with the
     # smallest cross-section is where the tail starts.
     base, smallest = None, np.inf
     slab = 0.04 * depth
-    for z in np.arange(centre[2] - 0.2 * depth, back + 0.1 * depth, -slab / 2):
-        part = verts[(verts[:, 2] < z) & (verts[:, 2] >= z - slab)]
+    for a in np.arange(centre_along + 0.2 * depth, back - 0.1 * depth, slab / 2):
+        part = verts[(along > a) & (along <= a + slab)]
         if len(part) < 20:
             continue
-        area = np.ptp(part[:, 0]) * np.ptp(part[:, 1])
+        area = np.ptp(part[:, across[0]]) * np.ptp(part[:, across[1]])
         if area < smallest:
             base, smallest = part.mean(axis=0), area
     if base is None:
@@ -1674,6 +1871,7 @@ def run_rig_pipeline(task_id: str, classify_id: str, user_id: str, host: str):
 
         # ── Persist ───────────────────────────────────────────────────────────
         _rig_tasks[task_id] = {'status': 'finalizing', 'progress': 90}
+        _stamp_glb_file(rigged_path, classify_id)
         _store.upsert_rig(classify_id, {
             'status':  'ok',
             'user_id': user_id,
@@ -2403,6 +2601,13 @@ def infer_joints():
             'source_image_path': active_path,
             'model_used':        model_used,
         }
+        # The joints model's depth guesses (0 = front), kept before the
+        # corrections below reset depth, to choose between parts along the
+        # depth axis in place_joint_depth. Geometric joints already have
+        # their depth from the mesh.
+        depth_hints = {} if model_used == 'geometric' else {
+            h.get('name'): (h.get('position_normalized') or {}).get('z')
+            for h in joints_info.get('joint_hints', []) if isinstance(h, dict)}
         log.info(f"GLB processing")
         if glb_path and os.path.exists(glb_path):
             if mesh is None:
@@ -2431,6 +2636,11 @@ def infer_joints():
             except Exception as e:
                 log.warning(f"Vision-based joint verification failed (non-fatal): {e}")
             log.info(f"Verified")
+            if model_used != 'geometric':
+                try:
+                    joints_data = place_joint_depth(joints_data, mesh, depth_hints)
+                except Exception as e:
+                    log.warning(f"Joint depth failed (non-fatal): {e}")
             # After verification, which judges joints against the front view
             # and would see a tail behind the body as misplaced.
             try:
@@ -2924,6 +3134,68 @@ def verify_and_snap_joints(joints_data: dict, mesh, object_type: str,
 
 # ── /mesh ─────────────────────────────────────────────────────────────────────
 
+@app.route('/joints/move', methods=['GET', 'POST'])
+def joints_move():
+    """
+    Move stored joints by hand, then /rig?force=true to rebuild the rig.
+
+    ?classify_id=  required
+    ?undo=true     put back the joints from before the last move instead
+    JSON body: {"positions": {"joint_elbow_left": [x, y, z], ...}} in the
+    rigged model's space. Joints not named stay where they are. The rig is
+    marked stale. Returns the stored joints.
+    """
+    if request.method == 'GET':
+        return jsonify({'status': 'ok'}), 200
+    try:
+        classify_id = request.args.get('classify_id', '').strip()
+        undo        = request.args.get('undo', '').lower() in ('1', 'true', 'yes')
+        if not classify_id:
+            return jsonify({'error': 'Missing classify_id'}), 400
+        record = hydrate(_store.get(classify_id))
+        if not record:
+            return jsonify({'error': f"classify_id '{classify_id}' not found"}), 404
+        joints = record.get('joints') or {}
+        if not joints.get('joint_hints'):
+            return jsonify({'error': 'No stored joints to move — run /infer_joints first',
+                            'classify_id': classify_id}), 422
+
+        if undo:
+            if not joints.get('previous_joint_hints'):
+                return jsonify({'error': 'Nothing to undo',
+                                'classify_id': classify_id}), 409
+            moved = {**joints, 'joint_hints': joints['previous_joint_hints']}
+            moved.pop('previous_joint_hints')
+            moved.pop('moved_by_hand', None)
+            unknown = []
+        else:
+            positions = (request.get_json(silent=True) or {}).get('positions')
+            if not isinstance(positions, dict) or not positions:
+                return jsonify({'error': 'Send {"positions": {joint name: [x, y, z]}}'}), 400
+            if not all(isinstance(v, (list, tuple)) and len(v) == 3
+                       and all(isinstance(c, (int, float)) for c in v)
+                       for v in positions.values()):
+                return jsonify({'error': 'Each position must be [x, y, z]'}), 400
+            glb_path = _joint_space_glb(classify_id)
+            if not os.path.exists(glb_path):
+                return jsonify({'error': 'No mesh found — run /mesh first'}), 422
+            mesh = trimesh.load(glb_path, force='mesh')
+            moved, unknown = move_joints(joints, positions, mesh.vertices)
+            if unknown and len(unknown) == len(positions):
+                return jsonify({'error': f"Unknown joints: {', '.join(unknown)}",
+                                'classify_id': classify_id}), 400
+
+        _store.upsert_joints(classify_id, moved)
+        _store.set_rig_status(classify_id, 'stale')
+        log.info(f"/joints/move {classify_id}: "
+                 f"{'undo' if undo else f'{len(positions) - len(unknown)} moved'}"
+                 f"{f', unknown {unknown}' if unknown else ''}; rig marked stale")
+        return jsonify({**moved, 'classify_id': classify_id, 'unknown': unknown})
+    except Exception as e:
+        log.error(f"/joints/move error: {e}")
+        return jsonify({'error': str(e)}), 500
+
+
 @app.route('/mesh', methods=['GET', 'POST'])
 def mesh():
     """
@@ -3243,6 +3515,7 @@ def _run_meshy_rig_task(task_id: str, classify_id: str, user_id: str, host: str)
 
         # ── Persist ───────────────────────────────────────────────────────────
         _rig_tasks[task_id] = {'status': 'finalizing', 'progress': 90}
+        _stamp_glb_file(rigged_path, classify_id)
         _store.upsert_rig(classify_id, {
             'status':             'ok',
             'user_id':            user_id,
@@ -3652,7 +3925,16 @@ def serve_result(filename):
         return jsonify({'error': 'forbidden'}), 403
     if not os.path.exists(full):
         return jsonify({'error': 'not found'}), 404
-    response = make_response(send_file(full))
+    # A rig made before rigs were stamped with their id still goes out with
+    # it, so a client can ask for that record to be re-rigged.
+    rigged = re.fullmatch(r'(?:.*/)?([^/]+)_rigged\.glb', filename)
+    if rigged:
+        with open(full, 'rb') as f:
+            glb = stamp_glb_id(f.read(), rigged.group(1))
+        response = make_response(glb)
+        response.headers['Content-Type'] = 'model/gltf-binary'
+    else:
+        response = make_response(send_file(full))
     response.headers['ngrok-skip-browser-warning'] = 'true'
     response.headers['Access-Control-Allow-Origin'] = '*'
     return response
