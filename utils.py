@@ -28,6 +28,7 @@ import sys
 import io
 import base64
 import logging
+import json
 import re
 import numpy as np
 import requests
@@ -513,6 +514,53 @@ def is_swimmer(object_type: str) -> bool:
     return False
 
 
+#: Swimmers that say nothing side-on: one is flat, one already stands up.
+_NOT_SIDE_ON = frozenset({'stingray', 'ray', 'seahorse'})
+
+
+def side_view_kind(classify_data: dict) -> str | None:
+    """
+    'animal', 'swimmer' or 'vehicle' for what is best pictured from the side
+    before it's made 3D, else None.
+
+    A horse, a shark or a car is long from front to back. Seen from the
+    front most of it is hidden, and the 3D maker has to invent it; from the
+    side nearly all of its shape and colouring is in the picture. What
+    stands upright or spreads its wings shows most from the front.
+    """
+    rig_type = (classify_data.get('rig_type') or '').strip().lower()
+    category = (classify_data.get('category') or '').strip().lower()
+    object_type = classify_data.get('object_type') or ''
+    if rig_type == 'vehicle' or (category == 'vehicle' and rig_type in ('', 'other')):
+        return 'vehicle'
+    if rig_type == 'quadruped':
+        return 'animal'
+    if rig_type in ('humanoid', 'biped', 'mechanical'):
+        return None   # a shark standing up with arms is rigged like a person
+    words = {w.rstrip('s') for w in re.findall(r'[a-z]+', object_type.lower())}
+    if is_swimmer(object_type) and not words & _NOT_SIDE_ON:
+        return 'swimmer'
+    return None
+
+
+SIDE_VIEW_POSES = {
+    'animal': (
+        "Redraw it in a true side view, in profile, facing left: head at the "
+        "left, rear at the right, body level. Standing with all four legs "
+        "straight down and apart, the two far legs a little ahead of the near "
+        "ones so that all four can be seen separately. The whole animal is in "
+        "the picture, with its tail held clear of its legs."),
+    'swimmer': (
+        "Redraw it in a true side view, in profile, facing left: head at the "
+        "left, tail at the right, body straight and level. The whole tail fin "
+        "and every other fin are spread and in the picture. No legs or arms."),
+    'vehicle': (
+        "Redraw it in a true side view, level with the ground, showing its "
+        "whole length from front to back. The wheels on the near side are "
+        "full round circles, not ovals, and nothing covers them."),
+}
+
+
 def _sweep(amp: float, lag: bool = False) -> list:
     """60-frame side-to-side cycle; lag delays it a quarter cycle."""
     if lag:
@@ -790,7 +838,7 @@ Rules:
       humanoid: "Keep the exact same character appearance. Repose into a T-pose with arms extended horizontally."
       biped:    "Keep the exact same appearance. Repose standing upright on two legs, legs slightly apart, facing forward. No arms."
       flying:   "Keep the exact same bird/creature appearance. Repose with wings fully extended horizontally, legs visible below, facing forward."
-      quadruped:"Keep the exact same animal appearance. Repose standing with all four legs apart and visible."
+      quadruped:"Keep the exact same animal appearance. Redraw in a true side view facing left, standing with all four legs apart and visible."
       other with requested limbs: "Keep the exact same appearance, materials, and character.
         Add simple cartoon arms and legs in a T-pose or A-pose, arms extended
         horizontally, standing upright, facing forward."
@@ -1583,6 +1631,55 @@ Return JSON in exactly this structure (adapt joint positions to match the image)
 
 Replace all "MEASURE_FROM_IMAGE" placeholders with values measured from the actual image.
 """
+
+
+#: What the side-view prompt measures on a four-legged animal: the middle of
+#: the body, and the two legs nearest the camera. Like a car's hidden wheels,
+#: the far legs are mirrored from these.
+SIDE_VIEW_JOINTS = (
+    'head', 'neck', 'chest', 'spine', 'pelvis',
+    'front_hip', 'front_knee', 'front_foot',
+    'rear_hip', 'rear_knee', 'rear_foot',
+)
+
+
+def _build_four_legged_side_prompt(object_type: str) -> str:
+    """Measure a four-legged animal's joints from a side view: the same idea
+    as _build_vehicle_prompt's wheels, with a whole leg in place of each."""
+    names = ', '.join(f'"{n}": {{"x": 0.0, "y": 0.0}}' for n in SIDE_VIEW_JOINTS)
+    return f"""This is a side view of a four-legged animal: "{object_type}".
+Measure where its joints are, to put a skeleton in it.
+
+COORDINATES, as fractions of the picture, which is cropped to the animal:
+  x = 0.0 at the left edge, 1.0 at the right edge
+  y = 0.0 at the BOTTOM edge (its feet), 1.0 at the TOP edge
+
+MEASURE each one from the picture. Every animal is different: do not guess
+from typical values. For the legs, use only the front leg and the back leg
+NEAREST the camera; the far ones are worked out from them.
+  head:       the middle of the head
+  neck:       halfway along the neck
+  chest:      inside the body, above the front legs
+  spine:      inside the body, halfway along the back
+  pelvis:     inside the body, above the back legs
+  front_hip:  the shoulder, where the front leg joins the body
+  front_knee: where the front leg bends, or halfway down it if it's straight
+  front_foot: the middle of the front foot, near y=0
+  rear_hip:   where the back leg joins the body
+  rear_knee:  where the back leg bends, or halfway down it if it's straight
+  rear_foot:  the middle of the back foot, near y=0
+Each point goes in the MIDDLE of that part, not on its outline. In each leg
+the hip is highest, then the knee, then the foot.
+
+Return ONLY valid JSON, no markdown:
+{{{names}}}
+"""
+
+
+def four_legged_template() -> dict:
+    """A fresh copy of the stock four-legged skeleton."""
+    text = _QUADRUPED_EXAMPLE_JSON
+    return json.loads(text[text.index('{'):text.rindex('}') + 1])
 
 
 def _build_vehicle_prompt(object_type: str, category: str,

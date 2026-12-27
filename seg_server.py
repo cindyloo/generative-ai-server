@@ -511,8 +511,9 @@ def _meshy_headers() -> dict:
     return {"Authorization": f"Bearer {meshy_key}"}
 
 
-def meshy_submit(img: Image.Image, object_type: str) -> str:
-    """Submit an image-to-3D task to Meshy (spends a credit). Returns its task id."""
+def meshy_submit(img: Image.Image, object_type: str, keep_pose: bool = False) -> str:
+    """Submit an image-to-3D task to Meshy (spends a credit). Returns its task
+    id. keep_pose: make it as pictured, asking for no T- or A-pose."""
     headers  = _meshy_headers()
     ot_lower = object_type.lower()
     pose_mode = (
@@ -522,6 +523,8 @@ def meshy_submit(img: Image.Image, object_type: str) -> str:
                               'fish', 'animal', 'creature'])
         else ""
     )
+    if keep_pose:
+        pose_mode = ""
     payload = {
         "image_url":      f"data:image/png;base64,{utils.img_to_b64(img)}",
         "ai_model":       "meshy-6",
@@ -1421,6 +1424,75 @@ def _find_legs(mesh, head_x: float | None = None) -> dict | None:
     return legs
 
 
+def _crop_to_subject(img_bytes: bytes) -> bytes:
+    """A picture cropped to what's in it: to its transparency, or else to
+    what isn't its plain white background."""
+    img = Image.open(io.BytesIO(img_bytes)).convert('RGBA')
+    pixels = np.asarray(img)
+    there = pixels[:, :, 3] > 8
+    if there.all():
+        there = (pixels[:, :, :3] < 245).any(axis=2)
+    rows, cols = np.flatnonzero(there.any(axis=1)), np.flatnonzero(there.any(axis=0))
+    if len(rows):
+        img = img.crop((int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1))
+    buf = io.BytesIO()
+    img.save(buf, format='PNG')
+    return buf.getvalue()
+
+
+def joints_from_side_view(img_bytes: bytes, object_type: str,
+                          turned_degrees: float) -> tuple[dict, str] | None:
+    """
+    A four-legged animal's joints measured from its side view, the way a
+    vehicle's wheels are: the near legs are measured, the far ones mirrored,
+    and the picture's length becomes the mesh's. (joints, model), or None if
+    no model gives a sensible answer.
+
+    turned_degrees is how far turn_to_front turned the mesh: +90 means the
+    head was at the picture's left. Positions are the rig's own, z = 0 the
+    back; place_four_legs then finds each leg's own place across the body.
+    """
+    img_bytes = _crop_to_subject(img_bytes)
+    prompt = utils._build_four_legged_side_prompt(object_type)
+    b64 = base64.b64encode(img_bytes).decode('utf-8')
+    for label, ask in (
+            ('claude', lambda: _try_claude(b64, 'image/png', prompt, 1024)),
+            ('gemini', lambda: _try_gemini(img_bytes, 'image/png', prompt)),
+            ('openai', lambda: _try_openai(b64, 'image/png', prompt, 1024))):
+        found = ask()
+        try:
+            at = {n: (float(found[n]['x']), float(found[n]['y']))
+                  for n in utils.SIDE_VIEW_JOINTS}
+        except (KeyError, TypeError, ValueError):
+            continue
+        if turned_degrees > 0:      # head at the left: x grows towards the back
+            at = {n: (1.0 - x, y) for n, (x, y) in at.items()}
+        in_order = (
+            all(-0.05 <= v <= 1.05 for p in at.values() for v in p)
+            and at['front_foot'][0] > at['rear_foot'][0]
+            and all(at[f'{e}_foot'][1] < at[f'{e}_knee'][1] < at[f'{e}_hip'][1]
+                    for e in ('front', 'rear')))
+        if not in_order:
+            log.warning(f"Side view joints from {label} make no sense: {at}")
+            continue
+        joints = utils.four_legged_template()
+        for hint in joints['joint_hints']:
+            name = hint['name'].replace('joint_', '')
+            side = 0.5
+            for ending, x in (('_left', 0.3), ('_right', 0.7)):
+                if name.endswith(ending):
+                    name, side = name[:-len(ending)], x
+            z, y = at['pelvis'][0], 0.0      # the root
+            if name in at:
+                z, y = at[name]
+            hint['position_normalized'] = {
+                'x': side, 'y': round(float(np.clip(y, 0, 1)), 4),
+                'z': round(float(np.clip(z, 0, 1)), 4)}
+        joints['measured_from'] = 'side_view'
+        return joints, label
+    return None
+
+
 def place_four_legs(joints_data: dict, mesh, depth_hints: dict | None = None) -> dict:
     """
     Put a four-legged body's joints where its legs and back are.
@@ -1436,7 +1508,12 @@ def place_four_legs(joints_data: dict, mesh, depth_hints: dict | None = None) ->
     When four separate legs can't be found (they touch, or it's lying down),
     only the depth of the hips and back is put right, from `depth_hints` (0 =
     front), kept inside the body. Any other body comes back untouched.
+
+    Joints measured from a side view (joints_from_side_view) already know how
+    high each one is and how far along the body: then the mesh only says
+    where in its own leg each goes, and the head and neck stay put.
     """
+    measured = joints_data.get('measured_from') == 'side_view'
     hint_map = {h['name']: h for h in joints_data.get('joint_hints', [])
                 if isinstance(h, dict) and h.get('name')}
     if not any(n.startswith('joint_front_') for n in hint_map) or \
@@ -1467,6 +1544,22 @@ def place_four_legs(joints_data: dict, mesh, depth_hints: dict | None = None) ->
 
     head_x = world('joint_head')[0] if 'joint_head' in hint_map else None
     legs = _find_legs(mesh, head_x)
+    if legs is None and measured:
+        # The legs touch. Along the body and up it is known; across it, a leg
+        # is a quarter of the way in from each side of the body just there.
+        log.info("  Four legs: not found apart; using the side view alone")
+        for end in ('front', 'rear'):
+            foot, knee = world(f'joint_{end}_foot_left'), world(f'joint_{end}_knee_left')
+            by = verts[(np.abs(verts[:, 2] - knee[2]) < 0.1 * brange[2])
+                       & (verts[:, 1] > foot[1]) & (verts[:, 1] < knee[1] + 0.05 * brange[1])]
+            lo, hi = ((by[:, 0].min(), by[:, 0].max()) if len(by) > 3
+                      else (bmin[0], bmin[0] + brange[0]))
+            for side, share in (('left', 0.25), ('right', 0.75)):
+                for part in ('hip', 'knee', 'foot'):
+                    w = world(f'joint_{end}_{part}_{side}')
+                    w[0] = lo + share * (hi - lo)
+                    put(f'joint_{end}_{part}_{side}', w)
+        return joints_data
     if legs is None:
         log.info("  Four legs: not found apart; depth from the model's guess")
         for name in hint_map:
@@ -1501,6 +1594,12 @@ def place_four_legs(joints_data: dict, mesh, depth_hints: dict | None = None) ->
             hip[1] = joined[1] + max(0.0, 0.5 * (back_y - joined[1]))
             foot = line[0].copy()
             knee_y = (hip[1] + foot[1]) / 2
+            if measured:
+                top = max(float(back_y), joined[1])
+                hip[1] = np.clip(world(f'joint_{end}_hip_{side}')[1], joined[1], top)
+                tall = hip[1] - foot[1]
+                knee_y = np.clip(world(f'joint_{end}_knee_{side}')[1],
+                                 foot[1] + 0.2 * tall, foot[1] + 0.8 * tall)
             knee = [np.interp(knee_y, line[:, 1], line[:, 0]), knee_y,
                     np.interp(knee_y, line[:, 1], line[:, 2])]
             put(f'joint_{end}_hip_{side}', hip)
@@ -1512,6 +1611,13 @@ def place_four_legs(joints_data: dict, mesh, depth_hints: dict | None = None) ->
         w[1] = inside(back_y, _depth_hits(upright, w[0], w[2]))
         put(f'joint_{name}', w)
     put('joint_root', [rear[0], bmin[1], rear[2]])
+    if measured:
+        for name in ('head', 'neck'):
+            w = world(f'joint_{name}')
+            w[0] = centre[0]
+            put(f'joint_{name}', w)
+        log.info("  Four legs: side view joints settled into the legs")
+        return joints_data
 
     # A head held low is in front of the body in the picture: along the line
     # through it there may be body all the way back.
@@ -2142,20 +2248,167 @@ def pending_meshy_task(classify_id: str, mesh_hash: str) -> str | None:
     return pending.get('meshy_task_id') if pending.get('mesh_hash') == mesh_hash else None
 
 
+def turn_glb(glb: bytes, degrees: float) -> bytes:
+    """
+    The GLB with its geometry turned about the up axis (+Y), its own nodes,
+    materials and textures untouched. The vertices themselves are turned, not
+    a node above them, so every later reader sees the same thing. Raises
+    ValueError for one it can't turn (compressed, animated or shared meshes).
+    """
+    magic, version, _length = struct.unpack_from('<4sII', glb)
+    json_len, json_type = struct.unpack_from('<I4s', glb, 12)
+    if magic != b'glTF' or version != 2 or json_type != b'JSON':
+        raise ValueError('not a GLB')
+    doc = json.loads(glb[20:20 + json_len])
+    bin_at = 20 + json_len
+    bin_len, = struct.unpack_from('<I', glb, bin_at)
+    blob = bytearray(glb[bin_at + 8:bin_at + 8 + bin_len])
+    if doc.get('skins') or doc.get('animations'):
+        raise ValueError('already rigged')
+    nodes = doc.get('nodes', [])
+
+    def matrix(node):
+        if 'matrix' in node:
+            return np.array(node['matrix'], dtype=float).reshape(4, 4).T
+        m = np.eye(4)
+        x, y, z, w = node.get('rotation', (0, 0, 0, 1))
+        m[:3, :3] = np.array([
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]) * np.array(node.get('scale', (1, 1, 1)))
+        m[:3, 3] = node.get('translation', (0, 0, 0))
+        return m
+
+    worlds = {}
+    def walk(i, above):
+        here = above @ matrix(nodes[i])
+        if 'mesh' in nodes[i]:
+            if nodes[i]['mesh'] in worlds:
+                raise ValueError('a mesh used twice')
+            worlds[nodes[i]['mesh']] = here
+        for child in nodes[i].get('children', []):
+            walk(child, here)
+    for i in doc['scenes'][doc.get('scene', 0)]['nodes']:
+        walk(i, np.eye(4))
+
+    a = np.radians(degrees)
+    turn = np.eye(4)
+    turn[0, 0] = turn[2, 2] = np.cos(a)
+    turn[0, 2], turn[2, 0] = np.sin(a), -np.sin(a)
+
+    done = {}
+    def change(index, how, key):
+        """Rewrite one float vector accessor in place; its rows become how(rows)."""
+        if index in done:
+            if done[index] != key:
+                raise ValueError('an accessor shared between meshes')
+            return
+        done[index] = key
+        acc = doc['accessors'][index]
+        if acc.get('componentType') != 5126 or 'sparse' in acc or 'bufferView' not in acc:
+            raise ValueError('compressed geometry')
+        view = doc['bufferViews'][acc['bufferView']]
+        if view.get('buffer', 0) != 0 or view.get('extensions'):
+            raise ValueError('compressed geometry')
+        width = {'VEC3': 3, 'VEC4': 4}[acc['type']]
+        rows = np.ndarray(
+            (acc['count'], width), '<f4', blob,
+            view.get('byteOffset', 0) + acc.get('byteOffset', 0),
+            (view.get('byteStride') or 4 * width, 4))
+        rows[:, :3] = how(rows[:, :3].astype(float))
+        if 'min' in acc or 'max' in acc:
+            acc['min'] = [float(v) for v in rows.min(axis=0)]
+            acc['max'] = [float(v) for v in rows.max(axis=0)]
+
+    def unit(v):
+        n = np.linalg.norm(v, axis=1, keepdims=True)
+        return v / np.where(n > 0, n, 1.0)
+
+    for m, world in worlds.items():
+        local = np.linalg.inv(world) @ turn @ world   # the turn, in mesh space
+        flat, move = local[:3, :3], local[:3, 3]
+        for prim in doc['meshes'][m]['primitives']:
+            if prim.get('extensions') or prim.get('targets'):
+                raise ValueError('compressed or morphing geometry')
+            att = prim['attributes']
+            change(att['POSITION'], lambda v: v @ flat.T + move, m)
+            if 'NORMAL' in att:
+                change(att['NORMAL'], lambda v: unit(v @ np.linalg.inv(flat)), m)
+            if 'TANGENT' in att:
+                change(att['TANGENT'], lambda v: unit(v @ flat.T), m)
+
+    payload = json.dumps(doc, separators=(',', ':')).encode('utf-8')
+    payload += b' ' * (-len(payload) % 4)
+    body = (struct.pack('<I4s', len(payload), b'JSON') + payload
+            + glb[bin_at:bin_at + 8] + bytes(blob) + glb[bin_at + 8 + bin_len:])
+    return struct.pack('<4sII', b'glTF', 2, 12 + len(body)) + body
+
+
+def _heading(img: Image.Image) -> str | None:
+    """Which way the creature in a picture faces: 'left', 'right', 'viewer',
+    or None if the vision model can't be reached."""
+    flat = Image.new('RGB', img.size, (255, 255, 255))
+    rgba = img.convert('RGBA')
+    flat.paste(rgba, mask=rgba.getchannel('A'))
+    prompt = ('Which way does the creature in this picture face? Look at which '
+              'edge of the picture its head is nearest. Answer with JSON only: '
+              '{"facing": "left"}, {"facing": "right"}, or {"facing": "viewer"} '
+              'if it faces the camera head-on.')
+    reply = _try_claude(utils.img_to_b64(utils.resize_if_needed(flat, max_size=512)),
+                        'image/png', prompt, max_tokens=50)
+    facing = str((reply or {}).get('facing', '')).strip().lower()
+    return facing if facing in ('left', 'right', 'viewer') else None
+
+
+def turn_to_front(glb_path: str, img: Image.Image) -> int:
+    """
+    Turn a creature made from a side-on picture to face front (+Z), as every
+    later step expects: the joint placement, the tail, the swim and walk
+    clips, and the apps that play them. Rewrites the file; returns the
+    degrees turned, 0 if it already faces front.
+
+    A mesh comes out facing the way its picture did, so the picture says
+    which end is the head. The mesh has the last word on whether it is
+    side-on at all: one longer front to back than across isn't.
+    """
+    size = trimesh.load(glb_path, force='mesh').extents
+    if size[2] > 1.2 * size[0]:
+        log.info(f"Turn: already runs front to back {np.round(size, 2)}")
+        return 0
+    facing = _heading(img)
+    if facing == 'viewer':
+        return 0
+    if facing is None:
+        if size[0] < 1.2 * size[2]:
+            return 0
+        facing = 'left'   # as the picture was asked for
+        log.warning("Turn: couldn't check which way it faces; assuming left")
+    degrees = 90 if facing == 'left' else -90
+    with open(glb_path, 'rb') as f:
+        turned = turn_glb(f.read(), degrees)
+    with open(glb_path, 'wb') as f:
+        f.write(turned)
+    log.info(f"Turn: faced {facing}, turned {degrees} to face front")
+    return degrees
+
+
 def _run_mesh_task(task_id: str, classify_id: str, img: Image.Image,
                    object_type: str, mesh_hash: str, host: str,
-                   meshy_task_id: str | None = None):
+                   meshy_task_id: str | None = None, side_on: str | None = None):
     """meshy_task_id resumes a task already submitted instead of paying for a
     new one. A new task's id is saved to {id}_meshy_pending.json as soon as
     Meshy accepts it, so a restart before the download finishes can resume
-    it; the file goes once the mesh is stored, or Meshy fails the task."""
+    it; the file goes once the mesh is stored, or Meshy fails the task.
+    side_on: utils.side_view_kind, for a picture taken from the side."""
     pending_path = _pending_meshy_path(classify_id)
     try:
         _mesh_tasks[task_id] = {'status': 'meshy', 'progress': 10}
         if meshy_task_id:
             log.info(f"Resuming Meshy task {meshy_task_id} for {classify_id}")
         else:
-            meshy_task_id = meshy_submit(img, object_type)
+            meshy_task_id = meshy_submit(img, object_type,
+                                         keep_pose=bool(side_on))
             os.makedirs(_rdir(classify_id), exist_ok=True)
             with open(pending_path, 'w') as f:
                 json.dump({'meshy_task_id': meshy_task_id, 'mesh_hash': mesh_hash,
@@ -2169,6 +2422,15 @@ def _run_mesh_task(task_id: str, classify_id: str, img: Image.Image,
         # Meshy's own USDZ (20-30 MB) isn't downloaded: nothing reads it, and
         # /rig writes the rigged USDZ. usdz_url keeps Meshy's link to it.
         usdz_path = None
+
+        # Before decimating, so both copies face the same way. A vehicle
+        # stays side-on: the wheel steps look for its length along X.
+        turned = 0
+        if side_on in ('animal', 'swimmer'):
+            try:
+                turned = turn_to_front(glb_path, img)
+            except Exception as e:
+                log.warning(f"Turning to face front failed (non-fatal): {e}")
 
         _mesh_tasks[task_id] = {'status': 'decimating', 'progress': 85}
         decimated_path = os.path.join(_rd, f"{classify_id}_decimated.glb")
@@ -2187,6 +2449,7 @@ def _run_mesh_task(task_id: str, classify_id: str, img: Image.Image,
             'usdz_path':          usdz_path,
             'usdz_url':           usdz_url,
             'decimated_glb_path': decimated_path,
+            'turned_degrees':     turned,
         })
         if os.path.exists(pending_path):
             os.unlink(pending_path)
@@ -2370,9 +2633,15 @@ def augment_image():
                             f"colors, materials, textures, and visual style. "
                             f"Only change the pose. ")
  
-        # Use stored augment_prompt from classify if available,
-        # otherwise build a rig-type-appropriate pose prompt
-        if stored_augment:
+        # Four-legged animals, fish and vehicles always go side-on. Otherwise
+        # use the stored augment_prompt from classify if available, or build
+        # a rig-type-appropriate pose prompt.
+        side_on = utils.side_view_kind(classify_data)
+        if side_on:
+            pose_prompt = utils.SIDE_VIEW_POSES[side_on]
+            style_anchor = style_anchor.replace(
+                "Only change the pose. ", "Only change the pose and the view. ")
+        elif stored_augment:
             pose_prompt = stored_augment
         elif user_prompt:
             pose_prompt = user_prompt
@@ -2385,9 +2654,6 @@ def augment_image():
         elif rig_type == 'flying':
             pose_prompt = ("Repose with wings fully extended horizontally, "
                            "facing forward, legs visible below if present.")
-        elif rig_type == 'quadruped':
-            pose_prompt = ("Repose standing with all four legs apart and "
-                           "clearly visible, facing forward.")
         else:
             pose_prompt = f"Repose the {object_type} in a neutral spread pose for 3D rigging."
  
@@ -2763,20 +3029,36 @@ def infer_joints():
                 log.warning(f"Could not extract mesh bounds: {e}")
                 mesh = None
 
+        # Pictured from the side, then turned to face front: the picture no
+        # longer lines up with the mesh, so show the model the mesh itself.
+        joints_info = None
+        model_used  = 'unknown'
+        turned = mesh_data.get('turned_degrees')
+        if mesh is not None and turned and rig_type.lower() == 'quadruped':
+            # As a vehicle's wheels are: measured on the side view itself.
+            try:
+                joints_info, model_used = joints_from_side_view(
+                    img_bytes, object_type, turned) or (None, 'unknown')
+            except Exception as e:
+                log.warning(f"Side view joints failed (non-fatal): {e}")
+        if mesh is not None and turned and joints_info is None:
+            img_bytes = front_view_cutout(mesh)
+            mime_type = 'image/png'
+            log.info("Turned mesh: placing joints on its own front view")
+
         log.info(f"Placing joints for: '{object_type}' ({category}) "
                  f"requested={requested_joints} "
                  f"mesh_bounds={'yes' if mesh_bounds else 'no'}")
 
         # ── Vision model ──────────────────────────────────────────────────────
-        joints_info = None
-        model_used  = 'unknown'
         try:
-            joints_info, model_used = classify_joints_with_vision(
-                img_bytes, mime_type, object_type, category,
-                requested_joints=requested_joints,
-                mesh_bounds=mesh_bounds,
-                rig_type=rig_type,
-            )
+            if joints_info is None:
+                joints_info, model_used = classify_joints_with_vision(
+                    img_bytes, mime_type, object_type, category,
+                    requested_joints=requested_joints,
+                    mesh_bounds=mesh_bounds,
+                    rig_type=rig_type,
+                )
         except Exception as e:
             log.warning(f"/infer_joints vision failed: {e} — trying geometric fallback")
 
@@ -2841,39 +3123,46 @@ def infer_joints():
         if glb_path and os.path.exists(glb_path):
             if mesh is None:
                 mesh = trimesh.load(glb_path, force='mesh')
-            try:
-                joints_data = snap_joints_to_mesh(joints_data, mesh)
-            except Exception as e:
-                log.warning(f"Snapping failed (non-fatal): {e}")
-            log.info(f"Snapped")
-            try:
-                rig_type = classify_data.get('rig_type', '')
-                joints_data = mesh_guided_joint_correction(
-                    joints_data, mesh, rig_type)
-            except Exception as e:
-                log.warning(f"Mesh-guided correction failed (non-fatal): {e}")
-            log.info(f"Mesh correction")
-            try:
-                joints_data = enforce_bilateral_symmetry(joints_data)
-            except Exception as e:
-                log.warning(f"Symmetry enforcement failed (non-fatal): {e}")
-            log.info(f"Mirrored")
-            try:
-                joints_data = verify_and_snap_joints(
-                    joints_data, mesh, object_type, rig_type,
-                    classify_id=classify_id, mesh_bounds=mesh_bounds)
-            except Exception as e:
-                log.warning(f"Vision-based joint verification failed (non-fatal): {e}")
-            log.info(f"Verified")
-            if model_used != 'geometric':
+            if joints_info.get('measured_from') == 'side_view':
+                # The corrections below are for joints guessed from the front.
                 try:
-                    joints_data = place_joint_depth(joints_data, mesh, depth_hints)
-                except Exception as e:
-                    log.warning(f"Joint depth failed (non-fatal): {e}")
-                try:
-                    joints_data = place_four_legs(joints_data, mesh, depth_hints)
+                    joints_data = place_four_legs(joints_data, mesh)
                 except Exception as e:
                     log.warning(f"Four-legged joints failed (non-fatal): {e}")
+            else:
+                try:
+                    joints_data = snap_joints_to_mesh(joints_data, mesh)
+                except Exception as e:
+                    log.warning(f"Snapping failed (non-fatal): {e}")
+                log.info(f"Snapped")
+                try:
+                    rig_type = classify_data.get('rig_type', '')
+                    joints_data = mesh_guided_joint_correction(
+                        joints_data, mesh, rig_type)
+                except Exception as e:
+                    log.warning(f"Mesh-guided correction failed (non-fatal): {e}")
+                log.info(f"Mesh correction")
+                try:
+                    joints_data = enforce_bilateral_symmetry(joints_data)
+                except Exception as e:
+                    log.warning(f"Symmetry enforcement failed (non-fatal): {e}")
+                log.info(f"Mirrored")
+                try:
+                    joints_data = verify_and_snap_joints(
+                        joints_data, mesh, object_type, rig_type,
+                        classify_id=classify_id, mesh_bounds=mesh_bounds)
+                except Exception as e:
+                    log.warning(f"Vision-based joint verification failed (non-fatal): {e}")
+                log.info(f"Verified")
+                if model_used != 'geometric':
+                    try:
+                        joints_data = place_joint_depth(joints_data, mesh, depth_hints)
+                    except Exception as e:
+                        log.warning(f"Joint depth failed (non-fatal): {e}")
+                    try:
+                        joints_data = place_four_legs(joints_data, mesh, depth_hints)
+                    except Exception as e:
+                        log.warning(f"Four-legged joints failed (non-fatal): {e}")
             # After verification, which judges joints against the front view
             # and would see a tail behind the body as misplaced.
             try:
@@ -3583,7 +3872,7 @@ def mesh():
         threading.Thread(
             target=_run_mesh_task,
             args=(task_id, classify_id, img, object_type, mesh_hash, request.host,
-                  resume_id),
+                  resume_id, utils.side_view_kind(classify_data)),
             daemon=True,
         ).start()
 
