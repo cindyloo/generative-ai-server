@@ -74,6 +74,9 @@ def check_the_picture_asked_for():
                       'augment_prompt': 'Repose facing forward.'}, 'facing left'),
                     ({'object_type': 'shark', 'rig_type': 'other'}, 'tail at the right'),
                     ({'object_type': 'car', 'rig_type': 'vehicle'}, 'full round circles'),
+                    ({'object_type': 'car', 'rig_type': 'vehicle', 'augment_prompt':
+                      'Repose into a side view of the vehicle'},
+                     'Only change the pose. Repose into a side view of the vehicle Clear'),
                     ({'object_type': 'girl', 'rig_type': 'humanoid'}, 'T-pose')):
                 asked['is'] = what
                 reply = s.app.test_client().post('/augment_image?classify_id=x&force=true')
@@ -84,6 +87,28 @@ def check_the_picture_asked_for():
         finally:
             s._store, s.edit_image_fal, s._rdir, s.hydrate = saved
     print('the picture asked for: ok')
+
+
+def check_the_pose_asked_of_meshy():
+    """T and A poses go to Meshy by name, side-on pictures included."""
+    sent = {}
+
+    class Reply:
+        def raise_for_status(self): pass
+        def json(self): return {'result': 'task'}
+    def post(_url, headers=None, json=None):
+        sent.update(pose=json.get('pose_mode'))
+        return Reply()
+    saved = s.requests.post, s._meshy_headers
+    s.requests.post, s._meshy_headers = post, lambda: {}
+    try:
+        for name, pose in (('human', 't-pose'), ('horse', 'a-pose'),
+                           ('fish', 'a-pose'), ('car', None)):
+            s.meshy_submit(PICTURE, name)
+            assert sent['pose'] == pose, (name, sent)
+    finally:
+        s.requests.post, s._meshy_headers = saved
+    print('the pose asked of Meshy: ok')
 
 
 def _file(mesh, node_transform=None):
@@ -267,6 +292,7 @@ def check_shark_tail():
 if __name__ == '__main__':
     check_what_goes_side_on()
     check_the_picture_asked_for()
+    check_the_pose_asked_of_meshy()
     check_turning_a_file()
     check_turned_to_face_front()
     check_joints_from_the_side()
