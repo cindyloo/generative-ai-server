@@ -431,8 +431,8 @@ def build_segment_weights(mesh_obj, armature_obj, skeleton_joints_data):
     for bi, bname in enumerate(bone_names_list):
         bname_lower = bname.lower()
         if any(p in bname_lower for p in
-               ['shoulder', 'elbow', 'hand', 'hip', 'knee', 'foot',
-                'wing_base', 'wing_mid', 'wing_tip']):
+               ['shoulder', 'elbow', 'wrist', 'hand', 'hip', 'knee', 'ankle',
+                'foot', 'wing_base', 'wing_mid', 'wing_tip']):
             limb_bone_indices.add(bi)
 
     all_parent_names = {b.parent.name for b in armature_obj.data.bones if b.parent}
@@ -604,7 +604,7 @@ def build_segment_weights(mesh_obj, armature_obj, skeleton_joints_data):
     # arms have no analogous "narrows back toward center" failure mode.
     ARM_INNER_FRACTION = 0.9
     LEG_INNER_FRACTION = 0.75
-    ARM_KEYWORDS = ('shoulder', 'elbow', 'hand', 'wing_base', 'wing_mid', 'wing_tip')
+    ARM_KEYWORDS = ('shoulder', 'elbow', 'wrist', 'hand', 'wing_base', 'wing_mid', 'wing_tip')
     chain_inner_bound_by_bone = {}
     for bi, (side, _side_margin) in chain_side_by_bone.items():
         head, tail = bone_segments[bi]
