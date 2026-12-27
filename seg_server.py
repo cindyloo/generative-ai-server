@@ -66,6 +66,8 @@ import sys
 import io
 import re
 import copy
+import types
+import itertools
 import base64
 import json
 import logging
@@ -1067,22 +1069,7 @@ def mesh_guided_joint_correction(joints_data: dict, mesh,
                         log.info(f"  GeoCorrect {name} Y: {old_y:.3f}→{norm['y']:.3f} "
                                  f"(foot centroid)")
 
-    elif rt == 'quadruped':
-        foot_verts = verts[verts[:, 1] < bmin[1] + 0.15 * brange[1]]
-        if len(foot_verts) > 20:
-            mid_x = (bmin[0] + bmax[0]) / 2
-            mid_z = (bmin[2] + bmax[2]) / 2
-            clusters = {
-                'joint_foot_front_left':  foot_verts[(foot_verts[:,0]<mid_x) & (foot_verts[:,2]<mid_z)],
-                'joint_foot_front_right': foot_verts[(foot_verts[:,0]>=mid_x)& (foot_verts[:,2]<mid_z)],
-                'joint_foot_rear_left':   foot_verts[(foot_verts[:,0]<mid_x) & (foot_verts[:,2]>=mid_z)],
-                'joint_foot_rear_right':  foot_verts[(foot_verts[:,0]>=mid_x)& (foot_verts[:,2]>=mid_z)],
-            }
-            for name, cluster in clusters.items():
-                if name in hint_map and len(cluster) > 0:
-                    norm = world_to_norm(cluster.mean(axis=0))
-                    hint_map[name]['position_normalized'] = norm
-                    log.info(f"  GeoCorrect {name} → foot centroid")
+    # Four-legged bodies: see place_four_legs, which runs once depth is known.
 
     return joints_data
 
@@ -1307,6 +1294,244 @@ def place_joint_depth(joints_data: dict, mesh, depth_hints: dict | None = None) 
     return joints_data
 
 
+def _slice_blobs(tri: np.ndarray, y: float, cell: float) -> list:
+    """
+    The separate pieces of the mesh at height y, seen from above:
+    [(centre (x, z), size), ...]. Built from where the triangles cross that
+    height, so it doesn't depend on how the vertices are spread.
+    """
+    ya, crossing = tri[:, :, 1], []
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        lo, hi = ya[:, i], ya[:, j]
+        cut = (lo < y) != (hi < y)
+        s = np.where(cut, (y - lo) / np.where(cut, hi - lo, 1.0), np.nan)[:, None]
+        crossing.append(tri[:, i][:, [0, 2]] + s * (tri[:, j] - tri[:, i])[:, [0, 2]])
+    ends = np.stack(crossing, axis=1)                    # (n, 3 edges, xz)
+    ends = ends[(~np.isnan(ends[:, :, 0])).sum(axis=1) == 2]
+    if not len(ends):
+        return []
+    ends = ends[~np.isnan(ends[:, :, 0])].reshape(-1, 2, 2)
+    # Points along every segment, no further apart than a cell.
+    n = int(np.clip(np.ceil(np.linalg.norm(ends[:, 1] - ends[:, 0], axis=1).max() / cell), 1, 200))
+    f = np.linspace(0, 1, n + 1)[None, :, None]
+    pts = (ends[:, :1] * (1 - f) + ends[:, 1:] * f).reshape(-1, 2)
+
+    cells = np.floor(pts / cell).astype(int)
+    left = set(map(tuple, cells))
+    label, count = {}, 0
+    while left:
+        todo = [left.pop()]
+        while todo:
+            c = todo.pop()
+            label[c] = count
+            for dx in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    q = (c[0] + dx, c[1] + dz)
+                    if q in left:
+                        left.remove(q)
+                        todo.append(q)
+        count += 1
+    of = np.array([label[tuple(c)] for c in cells])
+    boxes = [(pts[of == k].min(axis=0), pts[of == k].max(axis=0)) for k in range(count)]
+    # A piece inside another (a hollow leg's inner wall) isn't its own.
+    return [((lo + hi) / 2, float(np.linalg.norm(hi - lo)))
+            for k, (lo, hi) in enumerate(boxes)
+            if not any(m != k and (l2 <= lo).all() and (h2 >= hi).all()
+                       and ((l2 < lo).any() or (h2 > hi).any())
+                       for m, (l2, h2) in enumerate(boxes))]
+
+
+def _find_legs(mesh, head_x: float | None = None) -> dict | None:
+    """
+    The four legs of a standing body: {'front_left': [(x, y, z), ...], ...},
+    each the middle of the leg from the ground up to where it joins the body.
+    None unless four legs stand apart from each other.
+
+    Front is +Z, the side the camera sees, and left is -X. A body drawn
+    side-on runs along X instead; then the front is the end the head is at
+    (`head_x`), and None if that isn't known.
+    """
+    tri = np.asarray(mesh.triangles)
+    lo, hi = tri.min(axis=(0, 1)), tri.max(axis=(0, 1))
+    size = hi - lo
+    cell = 0.015 * float(max(size[0], size[2]))
+    ys = lo[1] + size[1] * np.arange(0.02, 0.80, 0.02)
+    levels = [_slice_blobs(tri, float(y), cell) for y in ys]
+
+    # The longest run of heights, from low down, showing as many pieces.
+    best = (0, 0)
+    i = 0
+    while i < len(levels) and ys[i] < lo[1] + 0.4 * size[1]:
+        j = i
+        while j < len(levels) and len(levels[j]) == len(levels[i]):
+            j += 1
+        if 4 <= len(levels[i]) <= 6 and j - i > best[0]:
+            best = (j - i, i)
+        i = j
+    if best[0] < 3:
+        return None
+    start = best[1]
+
+    # Which four, if a tail hangs down too: the four nearest a rectangle.
+    def corners(four):
+        c = np.array([levels[start][k][0] for k in four])
+        spread = np.ptp(c, axis=0)
+        along = 0 if spread[0] > 1.25 * spread[1] else 1
+        order = np.argsort(c[:, along])
+        pairs = [sorted(p, key=lambda k: c[k, 1 - along]) for p in (order[:2], order[2:])]
+        (a, b), (d, e) = pairs
+        off = (np.linalg.norm(c[a] + c[e] - c[b] - c[d])
+               + abs(c[a, along] - c[b, along]) + abs(c[d, along] - c[e, along]))
+        return off / max(float(spread.max()), 1e-9), along, [[four[k] for k in p] for p in pairs]
+    off, along, (low_end, high_end) = min(
+        (corners(f) for f in itertools.combinations(range(len(levels[start])), 4)),
+        key=lambda r: r[0])
+    if off > 0.6:
+        return None
+    if along == 1:                       # facing the camera
+        front, rear = high_end, low_end
+    elif head_x is None:
+        return None
+    elif head_x > (lo[0] + hi[0]) / 2:   # facing +X: its left is +Z
+        front, rear = high_end[::-1], low_end[::-1]
+    else:
+        front, rear = low_end, high_end
+    chosen = dict(zip(('front_left', 'front_right', 'rear_left', 'rear_right'),
+                      (*front, *rear)))
+
+    legs = {}
+    for name, k in chosen.items():
+        centre, width = levels[start][k]
+        line = [(ys[start], centre)]
+        widths = [width]
+        for step in (-1, 1):
+            at, i = centre, start + step
+            while 0 <= i < len(levels) and levels[i]:
+                c, w = min(levels[i], key=lambda b: np.linalg.norm(b[0] - at))
+                usual = float(np.median(widths))
+                # Wider, or its middle jumps: it has joined the body.
+                if w > 1.7 * usual or np.linalg.norm(c - at) > 0.5 * usual:
+                    break
+                line.append((ys[i], c))
+                widths.append(w)
+                at = c
+                i += step
+        line.sort(key=lambda p: p[0])
+        legs[name] = [(float(c[0]), float(y), float(c[1])) for y, c in line]
+    return legs
+
+
+def place_four_legs(joints_data: dict, mesh, depth_hints: dict | None = None) -> dict:
+    """
+    Put a four-legged body's joints where its legs and back are.
+
+    In the picture a horse facing the camera has its back legs behind its
+    front ones and its whole back end-on, so the joints model can't see where
+    they go, and place_joint_depth's "middle of the solid part" is the middle
+    of the barrel for the hips, pelvis, spine and chest alike. The mesh knows:
+    follow each leg up from the ground (_find_legs). The foot goes at the
+    bottom, the hip just above where the leg joins the body, the knee halfway,
+    the chest over the front legs and the pelvis over the back ones.
+
+    When four separate legs can't be found (they touch, or it's lying down),
+    only the depth of the hips and back is put right, from `depth_hints` (0 =
+    front), kept inside the body. Any other body comes back untouched.
+    """
+    hint_map = {h['name']: h for h in joints_data.get('joint_hints', [])
+                if isinstance(h, dict) and h.get('name')}
+    if not any(n.startswith('joint_front_') for n in hint_map) or \
+            not any(n.startswith('joint_rear_') for n in hint_map):
+        return joints_data
+    depth_hints = depth_hints or {}
+    verts = np.asarray(mesh.vertices)
+    bmin = verts.min(axis=0)
+    brange = verts.max(axis=0) - bmin
+    brange[brange == 0] = 1.0
+    upright = types.SimpleNamespace(triangles=np.asarray(mesh.triangles)[:, :, [0, 2, 1]])
+
+    def world(name):
+        p = hint_map[name].get('position_normalized') or {}
+        return bmin + np.array([p.get('x', 0.5), p.get('y', 0.5), p.get('z', 0.5)]) * brange
+
+    def put(name, w):
+        if name in hint_map:
+            n = np.clip((np.asarray(w, dtype=float) - bmin) / brange, 0, 1)
+            hint_map[name]['position_normalized'] = {
+                k: round(float(v), 4) for k, v in zip('xyz', n)}
+
+    def inside(value, hits):
+        """The nearest place to value well inside the solid stretches."""
+        spans = [(b + 0.15 * (f - b), f - 0.15 * (f - b)) for f, b in _solid_spans(hits)]
+        return min((float(np.clip(value, *s)) for s in spans),
+                   key=lambda v: abs(v - value), default=value)
+
+    head_x = world('joint_head')[0] if 'joint_head' in hint_map else None
+    legs = _find_legs(mesh, head_x)
+    if legs is None:
+        log.info("  Four legs: not found apart; depth from the model's guess")
+        for name in hint_map:
+            if name.replace('joint_', '').split('_left')[0].split('_right')[0] not in (
+                    'front_hip', 'rear_hip', 'pelvis', 'spine', 'chest', 'neck', 'head'):
+                continue
+            guess = depth_hints.get(name)
+            if guess is None and name.endswith(('_left', '_right')):   # mirrored
+                guess = depth_hints.get(name.replace('_left', '_#').replace('_right', '_left')
+                                        .replace('_#', '_right'))
+            if not isinstance(guess, (int, float)):
+                continue
+            w = world(name)
+            w[2] = inside(bmin[2] + (1 - float(np.clip(guess, 0, 1))) * brange[2],
+                          _depth_hits(mesh, w[0], w[1]))
+            put(name, w)
+        return joints_data
+
+    tops = {n: np.array(line[-1]) for n, line in legs.items()}
+    front = (tops['front_left'] + tops['front_right']) / 2
+    rear = (tops['rear_left'] + tops['rear_right']) / 2
+    centre = (front + rear) / 2
+    # How high the back runs: the middle of the body between the legs.
+    spans = _solid_spans(_depth_hits(upright, centre[0], centre[2]))
+    back_y = (sum(max(spans, key=lambda s: s[0] - s[1])) / 2 if spans
+              else max(front[1], rear[1]) + 0.05 * brange[1])
+
+    for side in ('left', 'right'):
+        for end, joined in (('front', front), ('rear', rear)):
+            line = np.array(legs[f'{end}_{side}'])
+            hip = line[-1].copy()
+            hip[1] = joined[1] + max(0.0, 0.5 * (back_y - joined[1]))
+            foot = line[0].copy()
+            knee_y = (hip[1] + foot[1]) / 2
+            knee = [np.interp(knee_y, line[:, 1], line[:, 0]), knee_y,
+                    np.interp(knee_y, line[:, 1], line[:, 2])]
+            put(f'joint_{end}_hip_{side}', hip)
+            put(f'joint_{end}_knee_{side}', knee)
+            put(f'joint_{end}_foot_{side}', foot)
+
+    for name, at in (('chest', front), ('spine', centre), ('pelvis', rear)):
+        w = np.array([at[0], back_y, at[2]])
+        w[1] = inside(back_y, _depth_hits(upright, w[0], w[2]))
+        put(f'joint_{name}', w)
+    put('joint_root', [rear[0], bmin[1], rear[2]])
+
+    # A head held low is in front of the body in the picture: along the line
+    # through it there may be body all the way back.
+    if 'joint_head' in hint_map and 'joint_chest' in hint_map:
+        head, chest = world('joint_head'), world('joint_chest')
+        ahead = front - rear
+        ahead[1] = 0
+        ahead /= max(float(np.linalg.norm(ahead)), 1e-9)
+        if (head - chest) @ ahead < 0 and abs(ahead[2]) > 0.5:
+            hits = _depth_hits(mesh, head[0], head[1])
+            if hits:
+                head[2] = inside(hits[0] if ahead[2] > 0 else hits[-1], hits)
+                put('joint_head', head)
+        neck = (chest + head) / 2
+        neck[2] = inside(neck[2], _depth_hits(mesh, neck[0], neck[1]))
+        put('joint_neck', neck)
+    log.info(f"  Four legs: joints placed along them, back at y={back_y:.3f}")
+    return joints_data
+
+
 def _back_direction(hint_map: dict, bmin, brange) -> tuple:
     """
     Which way is the back of the body: (axis, sign), the back being the far
@@ -1438,8 +1663,12 @@ def enforce_bilateral_symmetry(joints_data: dict) -> dict:
         ('joint_hip_left',        'joint_hip_right'),
         ('joint_knee_left',       'joint_knee_right'),
         ('joint_foot_left',       'joint_foot_right'),
-        ('joint_foot_front_left', 'joint_foot_front_right'),
-        ('joint_foot_rear_left',  'joint_foot_rear_right'),
+        ('joint_front_hip_left',  'joint_front_hip_right'),
+        ('joint_front_knee_left', 'joint_front_knee_right'),
+        ('joint_front_foot_left', 'joint_front_foot_right'),
+        ('joint_rear_hip_left',   'joint_rear_hip_right'),
+        ('joint_rear_knee_left',  'joint_rear_knee_right'),
+        ('joint_rear_foot_left',  'joint_rear_foot_right'),
     ]
 
     for left_name, right_name in pairs:
@@ -2641,6 +2870,10 @@ def infer_joints():
                     joints_data = place_joint_depth(joints_data, mesh, depth_hints)
                 except Exception as e:
                     log.warning(f"Joint depth failed (non-fatal): {e}")
+                try:
+                    joints_data = place_four_legs(joints_data, mesh, depth_hints)
+                except Exception as e:
+                    log.warning(f"Four-legged joints failed (non-fatal): {e}")
             # After verification, which judges joints against the front view
             # and would see a tail behind the body as misplaced.
             try:
@@ -2687,7 +2920,10 @@ def snap_joints_to_mesh(joints_data: dict, mesh) -> dict:
     hints = joints_data.get('joint_hints', [])
     base_joint_names = [h['name'] for h in hints
                         if any(x in h.get('name', '').lower()
-                               for x in ['hip', 'shoulder', 'wing_base'])]
+                               for x in ['hip', 'shoulder', 'wing_base'])
+                        # place_four_legs puts these over their legs; the
+                        # nearest skin to a guess at them is the flank.
+                        and not h['name'].startswith(('joint_front_', 'joint_rear_'))]
 
     for hint in hints:
         if hint['name'] not in base_joint_names:
