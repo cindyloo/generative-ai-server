@@ -1087,17 +1087,22 @@ def mesh_guided_joint_correction(joints_data: dict, mesh,
     return joints_data
 
 
-def _upgrade_cached_tail(classify_id: str, record: dict) -> dict:
+def _upgrade_cached_joints(classify_id: str, record: dict) -> dict:
     """
-    Stored joints for a fish or bird made before tails existed: add the tail
-    from the mesh (no model call), store it, and mark the rig stale so the
-    next /rig rebuilds it with the tail. Anything else comes back untouched.
+    Stored joints made before tails, wrists and ankles existed: add what's
+    missing from the mesh (no model call) -- a fish's or bird's tail, a
+    wrist between elbow and hand, an ankle between knee and foot -- store
+    them, and mark the rig stale so the next /rig rebuilds it with them.
+    Anything with nothing to add comes back untouched.
     """
     joints = record.get('joints') or {}
     object_type = (record.get('classify') or {}).get('object_type', '')
     names = {h.get('name', '') for h in joints.get('joint_hints', [])
              if isinstance(h, dict)}
-    if not has_tail(object_type) or any('tail' in n for n in names):
+    wants_tail = has_tail(object_type) and not any('tail' in n for n in names)
+    wants_ends = any(a in names and b in names and new not in names
+                     for a, b, new, _part in _WRIST_ANKLE_CHAINS)
+    if not (wants_tail or wants_ends):
         return joints
     _dec = ps._resolve_path(classify_id, 'decimated.glb')
     _full = ps._resolve_path(classify_id, 'mesh.glb')
@@ -1105,16 +1110,22 @@ def _upgrade_cached_tail(classify_id: str, record: dict) -> dict:
     if not os.path.exists(glb_path):
         return joints
     try:
-        upgraded = add_tail(copy.deepcopy(joints),
-                            trimesh.load(glb_path, force='mesh'), object_type)
+        mesh = trimesh.load(glb_path, force='mesh')
+        upgraded = copy.deepcopy(joints)
+        if wants_tail:
+            upgraded = add_tail(upgraded, mesh, object_type)
+        if wants_ends:
+            upgraded = add_wrists_ankles(upgraded, mesh)
     except Exception as e:
-        log.warning(f"Tail upgrade failed for {classify_id} (non-fatal): {e}")
+        log.warning(f"Joint upgrade failed for {classify_id} (non-fatal): {e}")
         return joints
-    if len(upgraded.get('joint_hints', [])) == len(joints.get('joint_hints', [])):
-        return joints   # add_tail found nothing behind the body
+    added = ({h.get('name') for h in upgraded.get('joint_hints', [])} - names)
+    if not added:
+        return joints   # e.g. add_tail found nothing behind the body
     _store.upsert_joints(classify_id, upgraded)
     _store.set_rig_status(classify_id, 'stale')
-    log.info(f"Tail added to cached joints of {classify_id}; rig marked stale")
+    log.info(f"Added {sorted(added)} to cached joints of {classify_id}; "
+             f"rig marked stale")
     return upgraded
 
 
@@ -1418,6 +1429,127 @@ def add_tail(joints_data: dict, mesh, object_type: str) -> dict:
     log.info(f"  Tail: base {to_norm(base)} tip {to_norm(tip)} "
              f"under {parent}")
     return joints_data
+
+
+#: (from, to, new joint, body_part): a wrist between each elbow and hand, an
+#: ankle between each knee and foot.
+_WRIST_ANKLE_CHAINS = (
+    ('joint_elbow_left',  'joint_hand_left',  'joint_wrist_left',  'wrist'),
+    ('joint_elbow_right', 'joint_hand_right', 'joint_wrist_right', 'wrist'),
+    ('joint_knee_left',   'joint_foot_left',  'joint_ankle_left',  'ankle'),
+    ('joint_knee_right',  'joint_foot_right', 'joint_ankle_right', 'ankle'),
+)
+
+#: Where along elbow->hand (knee->foot) a wrist (ankle) goes when the mesh
+#: doesn't narrow anywhere: a plain tube of an arm.
+_WRIST_ANKLE_DEFAULT_T = 0.8
+
+
+def add_wrists_ankles(joints_data: dict, mesh) -> dict:
+    """
+    Put a wrist between each elbow and hand, and an ankle between each knee
+    and foot, so a hand or a foot can bend.
+
+    joint_hand sits at the arm's outermost vertex (the fingertips) and
+    joint_foot at the middle of the sole (mesh_guided_joint_correction), so
+    without these a "hand" turns about its fingertips and a foot about its
+    sole. The joints model isn't asked for them; the mesh knows: slice the
+    limb across, from halfway down the forearm (shin) to near the end, and
+    the wrist (ankle) is where it is thinnest, just before the hand (foot)
+    widens. A limb that doesn't narrow (a plain tube) gets one at
+    _WRIST_ANKLE_DEFAULT_T on the elbow->hand line, which the joints around
+    it already put inside the limb; otherwise it goes in the middle of the
+    thinnest slice (wrist_ankle_place).
+
+    Skinning goes by distance to bone segments, so the forearm then follows
+    elbow->wrist and the hand wrist->hand. Leaves alone a chain that already
+    has its wrist or ankle, or lacks either end.
+    """
+    hints = joints_data.get('joint_hints', [])
+    hint_map = {h.get('name'): h for h in hints if isinstance(h, dict)}
+    todo = [c for c in _WRIST_ANKLE_CHAINS
+            if c[0] in hint_map and c[1] in hint_map and c[2] not in hint_map]
+    if not todo:
+        return joints_data
+
+    verts  = np.asarray(mesh.vertices)
+    bmin   = verts.min(axis=0)
+    brange = verts.max(axis=0) - bmin
+    brange[brange == 0] = 1.0
+
+    def to_world(p):
+        return bmin + np.array([p.get('x', 0.5), p.get('y', 0.5),
+                                p.get('z', 0.5)]) * brange
+
+    def to_norm(w):
+        n = np.clip((w - bmin) / brange, 0.0, 1.0)
+        return {'x': round(float(n[0]), 4), 'y': round(float(n[1]), 4),
+                'z': round(float(n[2]), 4)}
+
+    skeleton = joints_data.setdefault('skeleton', [])
+    for start, end, name, part in todo:
+        a = to_world(hint_map[start].get('position_normalized', {}))
+        b = to_world(hint_map[end].get('position_normalized', {}))
+        t, where = wrist_ankle_place(verts, a, b)
+        hints.append({'name': name, 'body_part': part, 'deforms_mesh': True,
+                      'position_normalized': to_norm(where)})
+        # start -> end becomes start -> name -> end.
+        for bone in skeleton:
+            if bone.get('parent') == start and bone.get('child') == end:
+                bone['child'] = name
+                break
+        else:
+            skeleton.append({'parent': start, 'child': name})
+        skeleton.append({'parent': name, 'child': end})
+        log.info(f"  {part.capitalize()}: {name} at {t:.2f} of {start}->{end} "
+                 f"{to_norm(where)}")
+    joints_data['joint_hints'] = hints
+    return joints_data
+
+
+def wrist_ankle_place(verts: np.ndarray, a: np.ndarray, b: np.ndarray):
+    """
+    Where between a (elbow, knee) and b (hand, foot) the limb is thinnest,
+    looking from 0.5 to 0.92 of the way: (t, the middle of the limb there).
+    If it doesn't narrow there by a tenth or more (a plain tube), t is
+    _WRIST_ANKLE_DEFAULT_T and the place is on the a->b line.
+
+    A slice is the vertices across a->b at t. Only the limb's own count:
+    those within twice the slice's 20th percentile of distance from the
+    line, since the limb's surface is the nearest thing to its own line and
+    a torso the arm hangs beside, or the other leg, sits beyond that. Its
+    thickness is the 75th percentile of their distance from their own
+    middle, across the limb -- not from the line, which runs at a slant:
+    joint_foot is the middle of the sole, forward of the ankle.
+    """
+    d = b - a
+    length = float(np.linalg.norm(d))
+    fallback = (_WRIST_ANKLE_DEFAULT_T, a + _WRIST_ANKLE_DEFAULT_T * d)
+    if length < 1e-6:
+        return fallback
+    u = d / length
+    rel = verts - a
+    t_all = rel @ u / length
+    perp = np.linalg.norm(rel - np.outer(t_all * length, u), axis=1)
+
+    half = 0.025
+    best, best_thickness, widest = None, np.inf, 0.0
+    for t in np.arange(0.5, 0.92 + 1e-9, half):
+        in_slice = np.abs(t_all - t) <= half
+        if in_slice.sum() < 8:
+            continue
+        p = perp[in_slice]
+        own = rel[in_slice][p <= 2.0 * np.percentile(p, 20) + 1e-9]
+        middle = own.mean(axis=0)
+        q = own - middle
+        across = np.linalg.norm(q - np.outer(q @ u, u), axis=1)
+        thickness = float(np.percentile(across, 75))
+        widest = max(widest, thickness)
+        if thickness < best_thickness:
+            best, best_thickness = (float(t), a + middle), thickness
+    if best is None or best_thickness > 0.9 * widest:
+        return fallback
+    return best
 
 
 def enforce_bilateral_symmetry(joints_data: dict) -> dict:
@@ -2471,7 +2603,7 @@ def infer_joints():
 
         if not force and record.get('joints'):
             log.info(f"joints cache hit: {classify_id}")
-            record['joints'] = _upgrade_cached_tail(classify_id, record)
+            record['joints'] = _upgrade_cached_joints(classify_id, record)
             return jsonify({
                 **record['joints'],
                 'classify_id':       classify_id,
@@ -2647,6 +2779,10 @@ def infer_joints():
                 joints_data = add_tail(joints_data, mesh, object_type)
             except Exception as e:
                 log.warning(f"Tail failed (non-fatal): {e}")
+            try:
+                joints_data = add_wrists_ankles(joints_data, mesh)
+            except Exception as e:
+                log.warning(f"Wrists and ankles failed (non-fatal): {e}")
             try:
                 viz_path = os.path.join(_rdir(classify_id), f"{classify_id}_joints_normalized_viz.glb")
                 visualize_normalized_joints(joints_data, mesh, viz_path)
