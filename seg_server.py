@@ -511,9 +511,8 @@ def _meshy_headers() -> dict:
     return {"Authorization": f"Bearer {meshy_key}"}
 
 
-def meshy_submit(img: Image.Image, object_type: str, keep_pose: bool = False) -> str:
-    """Submit an image-to-3D task to Meshy (spends a credit). Returns its task
-    id. keep_pose: make it as pictured, asking for no T- or A-pose."""
+def meshy_submit(img: Image.Image, object_type: str) -> str:
+    """Submit an image-to-3D task to Meshy (spends a credit). Returns its task id."""
     headers  = _meshy_headers()
     ot_lower = object_type.lower()
     pose_mode = (
@@ -523,8 +522,6 @@ def meshy_submit(img: Image.Image, object_type: str, keep_pose: bool = False) ->
                               'fish', 'animal', 'creature'])
         else ""
     )
-    if keep_pose:
-        pose_mode = ""
     payload = {
         "image_url":      f"data:image/png;base64,{utils.img_to_b64(img)}",
         "ai_model":       "meshy-6",
@@ -2407,8 +2404,7 @@ def _run_mesh_task(task_id: str, classify_id: str, img: Image.Image,
         if meshy_task_id:
             log.info(f"Resuming Meshy task {meshy_task_id} for {classify_id}")
         else:
-            meshy_task_id = meshy_submit(img, object_type,
-                                         keep_pose=bool(side_on))
+            meshy_task_id = meshy_submit(img, object_type)
             os.makedirs(_rdir(classify_id), exist_ok=True)
             with open(pending_path, 'w') as f:
                 json.dump({'meshy_task_id': meshy_task_id, 'mesh_hash': mesh_hash,
@@ -2633,11 +2629,11 @@ def augment_image():
                             f"colors, materials, textures, and visual style. "
                             f"Only change the pose. ")
  
-        # Four-legged animals, fish and vehicles always go side-on. Otherwise
-        # use the stored augment_prompt from classify if available, or build
-        # a rig-type-appropriate pose prompt.
+        # Four-legged animals and fish always go side-on. Otherwise use the
+        # stored augment_prompt from classify if available (a vehicle's asks
+        # for a side view), or build a rig-type-appropriate pose prompt.
         side_on = utils.side_view_kind(classify_data)
-        if side_on:
+        if side_on and not (side_on == 'vehicle' and (stored_augment or user_prompt)):
             pose_prompt = utils.SIDE_VIEW_POSES[side_on]
             style_anchor = style_anchor.replace(
                 "Only change the pose. ", "Only change the pose and the view. ")
