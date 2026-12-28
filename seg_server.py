@@ -20,7 +20,7 @@ Routes
   GET  /gallery_page
   GET  /gallery_data?user_id=
   POST /decimate?ratio=
-  POST /convert_to_usdz?glb_url=
+  POST /convert_to_usdz              (raw GLB body → USDZ, or ?glb_url=)
 
 Pipeline
 --------
@@ -1077,7 +1077,7 @@ def mesh_guided_joint_correction(joints_data: dict, mesh,
 def _upgrade_cached_joints(classify_id: str, record: dict) -> dict:
     """
     Stored joints made before tails, wrists and ankles existed: add what's
-    missing from the mesh (no model call) -- a fish's or bird's tail, a
+    missing from the mesh (no model call) -- a fish's, bird's or horse's tail, a
     wrist between elbow and hand, an ankle between knee and foot -- store
     them, and mark the rig stale so the next /rig rebuilds it with them.
     Anything with nothing to add comes back untouched.
@@ -1086,7 +1086,7 @@ def _upgrade_cached_joints(classify_id: str, record: dict) -> dict:
     object_type = (record.get('classify') or {}).get('object_type', '')
     names = {h.get('name', '') for h in joints.get('joint_hints', [])
              if isinstance(h, dict)}
-    wants_tail = has_tail(object_type) and not any('tail' in n for n in names)
+    wants_tail = _wants_tail(object_type, names)
     wants_ends = any(a in names and b in names and new not in names
                      for a, b, new, _part in _WRIST_ANKLE_CHAINS)
     if not (wants_tail or wants_ends):
@@ -1199,7 +1199,8 @@ def move_joints(joints_data: dict, positions: dict, verts) -> tuple[dict, list]:
 
 
 #: object_type words for creatures with a tail behind the body: fish and
-#: birds. (Not every flyer: a bee has no tail.)
+#: birds. (Not every flyer: a bee has no tail.) A four-legged animal is known
+#: by its joints instead.
 TAILED_KEYWORDS = frozenset({
     'fish', 'shark', 'whale', 'dolphin', 'eel', 'koi', 'guppy', 'salmon',
     'trout', 'tuna', 'minnow', 'tadpole', 'seahorse',
@@ -1218,6 +1219,66 @@ def has_tail(object_type: str) -> bool:
         if word in TAILED_KEYWORDS or word.endswith(('fish', 'bird')):
             return True
     return False
+
+
+def _wants_tail(object_type: str, names: set) -> bool:
+    """Whether to look for a tail on this skeleton: a fish or bird by its
+    name, anything on four legs by its joints (it may turn out to have none)."""
+    return (not any('tail' in (n or '') for n in names)
+            and (has_tail(object_type)
+                 or any((n or '').startswith('joint_rear_') for n in names)))
+
+
+def _four_legged_tail(verts, axis: int, sign: float, centre) -> tuple | None:
+    """
+    (base, middle) of a four-legged animal's tail, or None if it has none.
+
+    It may stick out, curl, stand up or hang to the ground close behind the
+    back legs, so how far back a point is says little. What sets a tail apart
+    is that it's narrow: going forward from the very back, the body starts
+    where the slices become as wide as half the hindquarters (or the two back
+    legs, side by side). Everything behind that is the tail. It joins the
+    body near the height of the back, and its end is whatever part of it is
+    furthest from there. The second joint goes halfway, so the end can curl.
+    """
+    side = 2 if axis == 0 else 0
+    along = verts[:, axis] * sign
+    size = np.ptp(verts, axis=0)
+    slab = 0.025 * size[axis]
+    here = float(centre[axis] * sign)
+
+    def width(a):
+        part = verts[np.abs(along - a) <= slab, side]
+        return float(np.ptp(part)) if len(part) > 2 else 0.0
+
+    body = max(width(a) for a in np.arange(here - 4 * slab, here + 4 * slab, slab))
+    start = float(along.max())
+    while start > here and width(start) < 0.5 * body:
+        start -= slab / 2
+    # The slice that reached the body reaches half a slab further back.
+    tail = verts[along > start + slab]
+    if start <= here or len(tail) < 8:
+        return None
+    join = tail[tail[:, axis] * sign < start + 3 * slab]
+    if not len(join):
+        return None
+    near = verts[np.abs(along - here) <= 2 * slab]
+    back = (float(centre[1]) + float(near[:, 1].max())) / 2
+    y = float(np.clip(back, join[:, 1].min(), join[:, 1].max()))
+    base = join[np.abs(join[:, 1] - y) <= max(0.05 * size[1],
+                                              np.abs(join[:, 1] - y).min())].mean(axis=0)
+    # At the rump, not in the tail's middle: rig.py gives whatever is in front
+    # of this joint to the body, and a hanging tail would be torn lengthwise.
+    base[axis] = (start + slab / 2) * sign
+    away = np.linalg.norm(tail - base, axis=1)
+    # A rounded rump, or a bear's stub, isn't something to swish.
+    if away.max() < 0.15 * size.max():
+        return None
+    share = away / away.max()
+    middle = tail[(share > 0.4) & (share < 0.65)]
+    if not len(middle):
+        return None
+    return base, middle.mean(axis=0)
 
 
 def _depth_hits(mesh, x: float, y: float) -> list:
@@ -1671,8 +1732,10 @@ def _back_direction(hint_map: dict, bmin, brange) -> tuple:
 
 def add_tail(joints_data: dict, mesh, object_type: str) -> dict:
     """
-    Give a fish or a bird a two-joint tail: joint_tail_base -> joint_tail_tip,
-    parented to the pelvis (or, for the pelvis-less flying skeleton, root).
+    Give a fish, a bird or a four-legged animal a two-joint tail:
+    joint_tail_base -> joint_tail_tip, parented to the pelvis (or, for the
+    pelvis-less flying skeleton, root). See _four_legged_tail for where a
+    four-legged animal's go; the rest of this is about fish and birds.
 
     The joints model sees the creature from the front, where its tail is
     often hidden behind the body — so it rarely places one.
@@ -1689,11 +1752,9 @@ def add_tail(joints_data: dict, mesh, object_type: str) -> dict:
     joint, and for a mesh with nothing substantial behind the body (a flat
     drawing).
     """
-    if not has_tail(object_type):
-        return joints_data
     hints = joints_data.get('joint_hints', [])
     names = {h.get('name') for h in hints if isinstance(h, dict)}
-    if any('tail' in (n or '') for n in names):
+    if not _wants_tail(object_type, names):
         return joints_data
     parent = next((n for n in ('joint_pelvis', 'joint_hips', 'joint_root')
                    if n in names), None)
@@ -1725,27 +1786,34 @@ def add_tail(joints_data: dict, mesh, object_type: str) -> dict:
     depth = brange[axis]
     back = along.max()
     centre_along = centre[axis] * sign
-    # A tail sticks out a good way: compared with the model's biggest
-    # dimension, not its depth, so a flat drawing isn't mistaken for a fish
-    # that's all tail.
-    if back - centre_along < 0.25 * brange.max():
-        log.info("  Tail: back of the mesh too short for a tail, skipping")
-        return joints_data
-    tip = verts[along > back - 0.08 * depth].mean(axis=0)
+    if any((n or '').startswith('joint_rear_') for n in names):
+        found = _four_legged_tail(verts, axis, sign, centre)
+        if found is None:
+            log.info("  Tail: nothing narrow behind the back legs, skipping")
+            return joints_data
+        base, tip = found
+    else:
+        # A tail sticks out a good way: compared with the model's biggest
+        # dimension, not its depth, so a flat drawing isn't mistaken for a fish
+        # that's all tail.
+        if back - centre_along < 0.25 * brange.max():
+            log.info("  Tail: back of the mesh too short for a tail, skipping")
+            return joints_data
+        tip = verts[along > back - 0.08 * depth].mean(axis=0)
 
-    # Slice from just behind the centre to near the back; the slice with the
-    # smallest cross-section is where the tail starts.
-    base, smallest = None, np.inf
-    slab = 0.04 * depth
-    for a in np.arange(centre_along + 0.2 * depth, back - 0.1 * depth, slab / 2):
-        part = verts[(along > a) & (along <= a + slab)]
-        if len(part) < 20:
-            continue
-        area = np.ptp(part[:, across[0]]) * np.ptp(part[:, across[1]])
-        if area < smallest:
-            base, smallest = part.mean(axis=0), area
-    if base is None:
-        base = centre + 0.6 * (tip - centre)
+        # Slice from just behind the centre to near the back; the slice with the
+        # smallest cross-section is where the tail starts.
+        base, smallest = None, np.inf
+        slab = 0.04 * depth
+        for a in np.arange(centre_along + 0.2 * depth, back - 0.1 * depth, slab / 2):
+            part = verts[(along > a) & (along <= a + slab)]
+            if len(part) < 20:
+                continue
+            area = np.ptp(part[:, across[0]]) * np.ptp(part[:, across[1]])
+            if area < smallest:
+                base, smallest = part.mean(axis=0), area
+        if base is None:
+            base = centre + 0.6 * (tip - centre)
 
     for name, where in (('joint_tail_base', base), ('joint_tail_tip', tip)):
         hints.append({'name': name, 'body_part': 'tail', 'deforms_mesh': True,
@@ -1766,6 +1834,10 @@ _WRIST_ANKLE_CHAINS = (
     ('joint_elbow_right', 'joint_hand_right', 'joint_wrist_right', 'wrist'),
     ('joint_knee_left',   'joint_foot_left',  'joint_ankle_left',  'ankle'),
     ('joint_knee_right',  'joint_foot_right', 'joint_ankle_right', 'ankle'),
+    # All four of a four-legged animal's.
+    *((f'joint_{end}_knee_{side}', f'joint_{end}_foot_{side}',
+       f'joint_{end}_ankle_{side}', 'ankle')
+      for end in ('front', 'rear') for side in ('left', 'right')),
 )
 
 #: Where along elbow->hand (knee->foot) a wrist (ankle) goes when the mesh
@@ -4497,12 +4569,14 @@ USDZ_CLIP_ORDER = ('swim', 'fly', 'walk', 'drive', 'idle')
 
 
 def convert_glb_to_usdz(glb_path: str, usdz_path: str,
-                        decimate_ratio: float | None = None) -> tuple[str, list]:
+                        decimate_ratio: float | None = None,
+                        clip_order: tuple = USDZ_CLIP_ORDER) -> tuple[str, list]:
     """
     Convert GLB to a Y-up USDZ with usdz_export.py in Blender. Every clip of
     an animated GLB is baked onto the one timeline; returns (usdz_path,
     clips), clips being [{'name', 'start', 'end'}] frame ranges, which are
-    also stored in the file's customLayerData under "clips".
+    also stored in the file's customLayerData under "clips". The first of
+    clip_order the GLB has leads; the rest keep the GLB's order.
 
     decimate_ratio (0-1) collapses every mesh to that fraction of its faces
     first, for rigs built on a full-resolution mesh (vehicles and mechanical
@@ -4515,7 +4589,7 @@ def convert_glb_to_usdz(glb_path: str, usdz_path: str,
          '--python', script, '--', os.path.abspath(glb_path),
          os.path.abspath(usdz_path),
          'none' if decimate_ratio is None else str(decimate_ratio),
-         ','.join(USDZ_CLIP_ORDER)],
+         ','.join(clip_order)],
         capture_output=True, text=True, timeout=600
     )
     log.info(result.stdout[-2000:])
@@ -4548,12 +4622,31 @@ def export_rigged_usdz(rigged_path: str,
 
 @app.route('/convert_to_usdz', methods=['GET', 'POST'])
 def convert_to_usdz():
+    """
+    Body: raw GLB bytes → the USDZ itself, with every clip on its timeline in
+    the GLB's order. Nothing is kept here.
+    Or ?glb_url= → JSON with a link to the USDZ and its clips.
+    """
     if request.method == 'GET':
         return jsonify({'status': 'ok'}), 200
     try:
         glb_url = request.args.get('glb_url', '').strip()
         if not glb_url:
-            return jsonify({'error': 'Missing glb_url parameter'}), 400
+            glb = request.get_data()
+            if not glb:
+                return jsonify({'error': 'Send a GLB as the body, or ?glb_url='}), 400
+            if glb[:4] != b'glTF':
+                return jsonify({'error': 'Body is not a binary glTF (GLB) file'}), 400
+            with tempfile.TemporaryDirectory() as tmp:
+                glb_path = os.path.join(tmp, 'model.glb')
+                usdz_path = os.path.join(tmp, 'model.usdz')
+                with open(glb_path, 'wb') as f:
+                    f.write(glb)
+                convert_glb_to_usdz(glb_path, usdz_path, clip_order=())
+                with open(usdz_path, 'rb') as f:
+                    response = make_response(f.read())
+            response.headers['Content-Type'] = 'model/vnd.usdz+zip'
+            return response
         resp = requests.get(glb_url, verify=False, timeout=60)
         resp.raise_for_status()
         uid       = str(uuid.uuid4())[:8]

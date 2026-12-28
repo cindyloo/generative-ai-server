@@ -27,6 +27,7 @@ objects); creature rigs are built on the decimated mesh already.
 """
 import json
 import os
+import struct
 import sys
 import tempfile
 
@@ -47,7 +48,21 @@ animated = [o for o in bpy.data.objects
             if o.animation_data and (o.animation_data.action or o.animation_data.nla_tracks)]
 actions  = list(bpy.data.actions)
 lead     = next((a for n in clip_order for a in actions if a.name == n), None)
-order    = ([lead] if lead else []) + [a for a in actions if a is not lead]
+
+
+def glb_clip_names(path):
+    """The GLB's animation names in file order. Blender lists its actions
+    alphabetically, and cuts their names to 63 characters."""
+    with open(path, 'rb') as f:
+        head = f.read(20)
+        doc = json.loads(f.read(struct.unpack_from('<I', head, 12)[0]))
+    return [a.get('name', '')[:63] for a in doc.get('animations') or []]
+
+
+in_file = {name: i for i, name in reversed(list(enumerate(glb_clip_names(glb_path))))}
+rest    = sorted((a for a in actions if a is not lead),
+                 key=lambda a: in_file.get(a.name, len(in_file)))
+order   = ([lead] if lead else []) + rest
 
 for o in animated:
     for track in o.animation_data.nla_tracks:
